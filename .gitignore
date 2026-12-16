@@ -1,0 +1,11 @@
+node_modules/
+dist/
+artifacts/
+test-results/
+playwright-report/
+.env*
+*.log
+*.local
+*.zip
+*.tsbuildinfo
+Dataverse-Workbench-Prompt.md

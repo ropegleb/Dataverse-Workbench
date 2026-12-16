@@ -1,0 +1,15 @@
+# Live verification checklist
+
+Use an authorized test environment with invented records. Do not record sensitive data. None of these live checks is claimed as passed.
+
+1. Verify the checksum, load the extracted ZIP in desktop Chrome, inspect the three permissions and confirm the popup gives guidance on an unrelated page. Sign in on an organization main.aspx tab. Launch and verify the hostname.
+2. Open a standard and a custom table absent from the current sitemap. Check schema and logical name search, primary key, localized labels, fields, lookup targets and both view sources against the maker's definitions. Change languages and refresh metadata.
+3. Create a query for active accounts created in the last 30 days. Require a 1:N contact with email ending in @example.com. Add an OR group for city equals Seattle or revenue greater than 100000. Include name, account ID, owner, status and status reason. Run with Ctrl+Enter and compare with the expected fixture records.
+4. Switch to Technical and Both. Inspect account GUID, owner type and GUID, state 0 and status reason. Verify cell copy, bulk IDs, record URL and opening a parent in the original environment. Compare server sorts, Shift-click ordering, next and previous pages and changed page size. Inspect results for duplicate parents with and without distinct.
+5. Try N:1, 1:N and N:N relationships. Compare outer-join child criteria with a parent-level null test on a linked alias. Validate a linked column and sort. Try a team owner, customer, choice, multi-select, false, zero, empty value, decimal and currency.
+6. Test date-only, user-local and independent dates with users in different time zones around midnight and daylight-saving boundaries. Compare values against Dataverse. Confirm current-user and relative filters.
+7. Save, reopen, duplicate and rename. Edit 30 to 29 in XML and switch back. Try malformed XML, a DTD, a supported query and an unsupported valid top projection. Confirm the original text survives. Test supported OData links in the same authenticated environment and confirm refusal for linked queries.
+8. Group by owner and count account IDs. Verify no synthetic record links. Compare distinct counts, date groupings and numeric aggregates. Confirm platform errors remain recoverable.
+9. Export selected, page and all rows as XLSX, CSV and JSON. Inspect GUIDs and formula-like text in Excel. Cancel during paging, test a failed later page and check partial-file prompts. Verify empty, unknown, exact and limited counts.
+10. Keep two organizations open. Switch active tabs and users, reload the workspace and navigate or close the source. Confirm no cross-environment reads or local history, and restore only a matching binding. Test an expired session, a denied table and throttling with an authorized simulator. Confirm drafts survive. Check that no returned rows enter browser storage.
+11. Verify keyboard-only interaction, screen-reader labels, zoom, focus, both themes and Russian text. Disable and clear history, remove saved queries and uninstall the extension.
