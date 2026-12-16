@@ -8,9 +8,9 @@ A Chrome extension for Dynamics 365 and Power Apps model-driven apps on Datavers
 
 ## Install and start
 
-This is a local build candidate. No release or Chrome Web Store listing is implied. Live tenant validation is pending.
+The extension is distributed as an unpacked Chrome extension through [GitHub Releases](https://github.com/ropegleb/Dataverse-Workbench/releases/latest). Live tenant validation is pending.
 
-1. Obtain the extension ZIP and matching SHA-256 file from an approved distribution. For a local build use `npm ci` and `npm run package` with Node 24.14.0.
+1. Under **Assets**, download `dataverse-workbench-v1.2.0.zip` and its matching `.sha256` file from [v1.2.0](https://github.com/ropegleb/Dataverse-Workbench/releases/tag/v1.2.0). The GitHub source archives contain the project files. For a local build use `npm ci` and `npm run package` with Node 24.14.0.
 2. Verify the checksum and extract the ZIP. Open `chrome://extensions`, enable Developer mode where allowed and click **Load unpacked**. Pick the directory containing `manifest.json`. Local builds can load `dist/` directly.
 3. Sign in to a supported model-driven app on its organization domain. Click the extension and select **Advanced Find**. Keep the source tab open.
 4. Use the gear for English or Russian and light, dark or system appearance. Use **Saved** for explicit local saves. **History** is opt-in.
