@@ -20,23 +20,30 @@ import {
 } from "@fluentui/react-icons";
 import { connect } from "../bridge";
 import type { ToolProps } from "../registry";
-import { Dialog, Menu, Picker, useT } from "../ui";
+import { Dialog, Menu, Picker, useT, useDecision } from "../ui";
+import { ConversionIssue, explain } from "./odata";
 import { scope, type Table, type Mode, type Row, type View } from "../types";
-import { Builder, Columns } from "./Builder";
+import { Builder } from "./Builder";
+import { Columns, type Presets } from "./Columns";
 import {
   compile,
+  formatView,
   fresh,
   key,
+  linkPaths,
   links,
   odata,
   paged,
   parse,
   validate,
+  withoutViewIds,
   type Catalog,
   type Query,
 } from "./query";
 import Grid, { copy, keysOf, type Snapshot } from "./Grid";
 import { download } from "./export";
+import { excelPlan, excelMessage, prepareExcel } from "./reimport";
+import { linkLabel } from "./Related";
 type Doc = View & { id: string; dirty: boolean };
 const uid = () => crypto.randomUUID();
 function read<T>(k: string, initial: T): T {
@@ -47,6 +54,7 @@ function read<T>(k: string, initial: T): T {
   }
 }
 export default function Workspace({ client, lang }: ToolProps) {
+  const ask = useDecision();
   const t = useT(),
     base = scope(client.env);
   const [tables, T] = useState<Table[]>([]),
@@ -80,7 +88,13 @@ export default function Workspace({ client, lang }: ToolProps) {
       localStorage.setItem(base + k, JSON.stringify(v));
       return true;
     } catch {
-      alert(t("Local storage full", "Не хватает места"));
+      void ask({
+        title: t("Unable to save", "Не удалось сохранить"),
+        message: t(
+          "Browser storage is full. Clear old searches and try again.",
+          "Хранилище браузера заполнено. Очистите старые запросы и попробуйте снова.",
+        ),
+      });
       return false;
     }
   }
@@ -90,7 +104,7 @@ export default function Workspace({ client, lang }: ToolProps) {
   function open(doc?: View) {
     const d = {
       name: doc?.name || t("New query", "Новый запрос"),
-      xml: doc?.xml || "",
+      xml: withoutViewIds(doc?.xml || ""),
       id: uid(),
       dirty: false,
     };
@@ -98,12 +112,15 @@ export default function Workspace({ client, lang }: ToolProps) {
     S(d.id);
     P("");
   }
-  function close(d: Doc) {
+  async function close(d: Doc) {
     if (
       d.dirty &&
-      !confirm(
-        t("Discard unsaved changes?", "Отменить несохранённые изменения?"),
-      )
+      !(await ask({
+        title: t("Discard changes?", "Не сохранять изменения?"),
+        message: d.name,
+        action: t("Discard", "Закрыть без сохранения"),
+        destructive: true,
+      }))
     )
       return;
     const rest = docs.filter((o) => o !== d);
@@ -111,22 +128,32 @@ export default function Workspace({ client, lang }: ToolProps) {
     if (d.id === selected) S(rest[0]?.id || "");
     if (!rest.length) open();
   }
-  function rename(d: Doc) {
-    const name = prompt(t("Query name", "Название запроса"), d.name)?.trim();
+  async function rename(d: Doc) {
+    const name = await ask({
+      title: t("Rename query", "Переименовать запрос"),
+      initial: d.name,
+      action: t("Rename", "Переименовать"),
+    });
     if (name) update({ ...d, name, dirty: true });
   }
-  function save(d: Doc) {
-    const name = prompt(
-      t(
-        "Saved locally for this account. Filters can contain sensitive data. Query name",
-        "Локально для этой учётной записи. Фильтры могут содержать конфиденциальные данные. Название",
+  async function save(d: Doc) {
+    const name = await ask({
+      title: t("Save query", "Сохранить запрос"),
+      message: t(
+        "Saved in this browser for your account. Filters may contain sensitive information.",
+        "Запрос сохранится в этом браузере для вашей учётной записи. Фильтры могут содержать личные данные.",
       ),
-      d.name,
-    )?.trim();
+      initial: d.name,
+      action: t("Save", "Сохранить"),
+    });
     if (
       !name ||
       (saved.some((s) => s.name === name) &&
-        !confirm(t("Overwrite saved query?", "Заменить сохранённый запрос?")))
+        !(await ask({
+          title: t("Replace saved query?", "Заменить сохранённый запрос?"),
+          message: name,
+          action: t("Replace", "Заменить"),
+        })))
     )
       return;
     const item = { ...d, name, dirty: false },
@@ -252,9 +279,16 @@ export default function Workspace({ client, lang }: ToolProps) {
                   continue;
                 }
               }
-              alert(
-                t("No matching authenticated tab", "Нет подходящей вкладки"),
-              );
+              void ask({
+                title: t(
+                  "No matching authenticated tab",
+                  "Нет подходящей вкладки",
+                ),
+                message: t(
+                  "Open the extension in the original organization with the same account.",
+                  "Откройте расширение в исходной организации с той же учётной записью.",
+                ),
+              });
             }}
           >
             {t("Reconnect", "Переподключить")}
@@ -335,9 +369,19 @@ export default function Workspace({ client, lang }: ToolProps) {
             </div>
           ))}
           <button
-            onClick={() => {
+            onClick={async () => {
               if (
-                confirm(t("Clear this list?", "Очистить список?")) &&
+                (await ask({
+                  title:
+                    panel === "saved"
+                      ? t(
+                          "Delete all saved queries?",
+                          "Удалить все сохранённые запросы?",
+                        )
+                      : t("Clear history?", "Очистить историю?"),
+                  action: t("Clear", "Очистить"),
+                  destructive: true,
+                })) &&
                 write(panel, [])
               )
                 (panel === "saved" ? F : H)([]);
@@ -388,6 +432,7 @@ function Editor({
   log,
 }: Props) {
   const t = useT();
+  const ask = useDecision();
   const [model, Q] = useState<Query | undefined>(() => inspect(d.xml).q),
     [meta, M] = useState<Catalog>({}),
     [views, W] = useState<View[]>([]),
@@ -403,11 +448,23 @@ function Editor({
     [mode, U] = useState<Mode>("formatted"),
     [logical, L] = useState(false);
   const [selected, select] = useState<Row[]>([]),
+    [review, setReview] = useState<{
+      bytes: Uint8Array;
+      headers: string[];
+      requested: number;
+    }>(),
+    [forImport, setForImport] = useState(false),
     [format, F] = useState("xlsx"),
     [range, G] = useState("page"),
     [exportMode, A] = useState<Mode>("formatted"),
     [progress, I] = useState(0),
     [partial, partialSet] = useState("");
+  const memory = useRef<Presets>({});
+  const [columnSource, setColumnSource] = useState("");
+  const openColumns = (alias = "") => {
+    setColumnSource(alias);
+    P("cols");
+  };
   const request = useRef<AbortController | null>(null),
     cookies = useRef<string[]>([]),
     code = useRef<HTMLPreElement>(null),
@@ -425,9 +482,11 @@ function Editor({
   function cancel() {
     request.current?.abort();
     request.current = null;
+    setReview(undefined);
     Y(false);
   }
   function edit(text: string, next?: Query) {
+    text = withoutViewIds(text);
     if (view && text !== views[Number(view)]?.xml) V("");
     cancel();
     E("");
@@ -435,9 +494,14 @@ function Editor({
     update({ ...d, xml: text, dirty: true });
     if (next) Q(next);
   }
-  function load(text: string) {
+  function load(text: string, fromView = false) {
+    memory.current = {};
     const info = inspect(text);
-    edit(text, info.q);
+    edit(fromView && info.q ? formatView(text) : text, info.q);
+    if (fromView) {
+      B(undefined);
+      select([]);
+    }
     X(!info.q);
     H(false);
   }
@@ -508,7 +572,17 @@ function Editor({
     Y(true);
     E("");
     try {
-      if (info.q) validate(override || model || info.q, meta);
+      if (info.q) {
+        // A selected view can introduce links before the metadata effect finishes.
+        const catalog = { ...meta };
+        await Promise.all(
+          names.split(",").map(async (name) => {
+            catalog[name] ??= await client.meta(name, lang);
+          }),
+        );
+        controller.signal.throwIfAborted();
+        validate(override || model || info.q, catalog);
+      }
       if (index === 1) cookies.current = [];
       const fixed =
         /^\s*<fetch\b[^>]*\s(?:top|page|count|paging-cookie)\s*=/.test(text);
@@ -562,6 +636,9 @@ function Editor({
   });
   const change = () => {
     if (q) {
+      if (model && linkPaths(q).length > linkPaths(model).length) {
+        J((h) => Math.max(h, Math.min(320, innerHeight - 300)));
+      }
       if (!q.columns.length && table) {
         q.columns.push(
           q.aggregate
@@ -572,9 +649,21 @@ function Editor({
       edit(compile(q), q);
     }
   };
-  const props = q ? { q, meta, client, tables, logical, change } : undefined;
-  const switchTable = (name: string) => {
-    if (d.dirty && !confirm(t("Replace this query?", "Заменить запрос?")))
+  const props = q
+    ? { q, meta, client, tables, logical, change, openColumns }
+    : undefined;
+  const switchTable = async (name: string) => {
+    if (
+      d.dirty &&
+      !(await ask({
+        title: t("Switch tables?", "Сменить таблицу?"),
+        message: t(
+          "Your current columns and filters will be replaced.",
+          "Текущие столбцы и фильтры будут заменены.",
+        ),
+        action: t("Switch", "Сменить"),
+      }))
+    )
       return;
     const tab = tables.find((x) => x.name === name)!;
     const next = fresh(tab);
@@ -591,15 +680,26 @@ function Editor({
     change();
     void run(1, q);
   };
-  let url = "",
-    why = "";
+  let url = "";
+  let issue: unknown;
   try {
-    if (parsed.q && table)
+    if (panel === "url" && parsed.q && table)
       url = odata(client.env.origin, table, parsed.q, meta);
-    else why = parsed.reason || parsed.error;
+    else
+      issue = new ConversionIssue(
+        parsed.reason ? "xml" : parsed.error && d.xml ? "syntax" : "table",
+        parsed.reason,
+      );
   } catch (e) {
-    why = (e as Error).message;
+    issue = e;
   }
+  const reason = explain(issue, lang);
+  const plan =
+    panel === "export" && snapshot
+      ? excelPlan(snapshot.table, snapshot.query, meta, stale)
+      : undefined;
+  const restriction =
+    plan?.reason || (!client.exportExcel ? "EXCEL_UNAVAILABLE" : "");
   async function exportFile() {
     if (!snapshot) return;
     const controller = new AbortController(),
@@ -611,7 +711,24 @@ function Editor({
     const rows: Row[] = [];
     let partial = "";
     try {
-      if (range === "all") {
+      let excel: Awaited<ReturnType<typeof prepareExcel>> | undefined;
+      if (forImport) {
+        if (restriction || !plan || !snapshot.query)
+          throw Error(restriction || "EXCEL_QUERY");
+        excel = await prepareExcel(
+          client,
+          snapshot.table,
+          snapshot.query,
+          plan.fields,
+          range === "all"
+            ? undefined
+            : range === "page"
+              ? snapshot.page.rows
+              : selected,
+          signal,
+          I,
+        );
+      } else if (range === "all") {
         let bytes = 0,
           cookie: string | undefined;
         for (let i = 1; ; i++) {
@@ -656,45 +773,74 @@ function Editor({
           }
         }
       } else rows.push(...(range === "page" ? snapshot.page.rows : selected));
-      if (!rows.length) throw Error("0 rows");
+      if (!excel && !rows.length) throw Error("0 rows");
       if (
         partial &&
-        !confirm(
-          t("Partial result. Download ", "Неполный результат. Скачать ") +
+        !(await ask({
+          title: t(
+            "Download incomplete results?",
+            "Скачать неполный результат?",
+          ),
+          message:
+            t("Rows available: ", "Получено строк: ") +
             rows.length +
-            "? " +
+            " · " +
             partial,
-        )
+          action: t("Download", "Скачать"),
+        }))
       ) {
         partialSet(partial);
         return;
       }
+      signal.throwIfAborted();
       const worker = new Worker(new URL("./worker.ts", import.meta.url), {
         type: "module",
       });
       try {
-        const data = await new Promise<Uint8Array>((resolve, reject) => {
+        const { bytes, headers } = await new Promise<{
+          bytes: Uint8Array;
+          headers?: string[];
+        }>((resolve, reject) => {
           worker.onmessage = (e) =>
-            e.data.error ? reject(Error(e.data.error)) : resolve(e.data.bytes);
+            e.data.error ? reject(Error(e.data.error)) : resolve(e.data);
           worker.onerror = () => reject(Error("Export"));
           signal.addEventListener("abort", () => reject(Error("Canceled")), {
             once: true,
           });
-          worker.postMessage({
-            rows,
-            keys: keysOf(snapshot),
-            mode: exportMode,
-            format,
-          });
+          worker.postMessage(
+            excel
+              ? { excel }
+              : {
+                  rows,
+                  keys: keysOf(snapshot),
+                  mode: exportMode,
+                  format,
+                },
+          );
         });
         signal.throwIfAborted();
-        download("results" + (partial ? "-partial" : "") + "." + format, data);
+        if (excel) {
+          if (!headers?.length) throw Error("EXCEL_COLUMNS");
+          if (headers.length !== excel.fieldCount) {
+            setReview({ bytes, headers, requested: excel.fieldCount });
+            return;
+          }
+          download(snapshot.table.name + "-dynamics.xlsx", bytes);
+        } else
+          download(
+            "results" + (partial ? "-partial" : "") + "." + format,
+            bytes,
+          );
         P("");
       } finally {
         worker.terminate();
       }
     } catch (e) {
-      if (!signal.aborted) partialSet((e as Error).message);
+      if (!signal.aborted) {
+        const message = (e as Error).message;
+        if (message === "401" || message === "DISCONNECTED") stop();
+        else partialSet(forImport ? excelMessage(message, t) : message);
+      }
     } finally {
       if (request.current === controller) Y(false);
     }
@@ -731,13 +877,15 @@ function Editor({
         <label>
           {t("Table", "Таблица")}
           <Picker
+            stacked="table"
             label={t("Table", "Таблица")}
             icon={<Table20Regular />}
             value={table?.name || ""}
             options={tables.map((x) => [
               x.name,
               logical ? x.name : x.label,
-              x.name + " · " + x.schema,
+              x.label === x.name ? undefined : logical ? x.label : x.name,
+              x.schema,
             ])}
             change={switchTable}
             placeholder={t("Select table", "Выберите таблицу")}
@@ -749,18 +897,26 @@ function Editor({
             label={t("View", "Представление")}
             value={view}
             options={views.map((v, i) => [String(i), v.name])}
-            change={(v) => {
+            change={async (v) => {
               if (
                 !d.dirty ||
                 (table && compile(fresh(table)) === d.xml) ||
-                confirm(
-                  t(
-                    "Replace query with this view?",
-                    "Заменить запрос представлением?",
+                (await ask({
+                  title: t(
+                    "Replace current query?",
+                    "Заменить текущий запрос?",
                   ),
-                )
+                  message:
+                    t(
+                      "Load columns, filters and sorting from ",
+                      "Загрузить столбцы, условия и сортировку из представления «",
+                    ) +
+                    views[+v].name +
+                    t("?", "»?"),
+                  action: t("Replace", "Заменить"),
+                }))
               ) {
-                load(views[+v].xml);
+                load(views[+v].xml, true);
                 V(v);
               }
             }}
@@ -769,8 +925,8 @@ function Editor({
         </label>
         <button
           className="bordered"
-          disabled={!props || (xml && !parsed.q)}
-          onClick={() => P("cols")}
+          disabled={!props || !table || (xml && !parsed.q)}
+          onClick={() => openColumns()}
         >
           <TableColumnAdd20Regular />
           {t("Columns", "Столбцы")} <small>{q?.columns.length}</small>
@@ -910,7 +1066,11 @@ function Editor({
                   onClick={() => {
                     q.filter.items = [];
                     q.links = [];
-                    q.columns = q.columns.filter((c) => !c.source);
+                    q.columns = q.columns.filter(
+                      (c) =>
+                        !c.source ||
+                        q.lookups?.some((l) => l.alias === c.source),
+                    );
                     q.orders = q.orders.filter((o) =>
                       q.columns.some((c) => key(c) === o.key),
                     );
@@ -1023,6 +1183,7 @@ function Editor({
         </button>
       )}
       <Grid
+        tables={tables}
         key={snapshot?.table.name}
         s={snapshot}
         {...{ meta, stale, busy, run, sort, size, max, mode, logical }}
@@ -1033,6 +1194,7 @@ function Editor({
           select(rows);
           G(rows.length ? "selected" : "page");
           A(mode);
+          setForImport(false);
           P("export");
           partialSet("");
         }}
@@ -1044,24 +1206,111 @@ function Editor({
           title={t("Columns & sorting", "Столбцы и сортировка")}
           close={() => P("")}
         >
-          <Columns {...props} />
-          <button className="primary" onClick={() => P("")}>
-            {t("Done", "Готово")}
-          </button>
+          <Columns
+            {...props}
+            initialSource={columnSource}
+            memory={memory}
+            close={() => P("")}
+          />
         </Dialog>
       )}
       {panel === "url" && (
         <Dialog title="OData URL" close={() => P("")}>
-          <code>
-            {url ||
-              t("No equivalent URL · ", "Нет эквивалентного URL · ") + why}
-          </code>
-          <button disabled={!url} onClick={() => copy(url)}>
-            {t("Copy", "Копировать")}
-          </button>
+          {url ? (
+            <>
+              <code>{url}</code>
+              <button className="primary" onClick={() => copy(url)}>
+                <Copy16Regular />
+                {t("Copy URL", "Копировать ссылку")}
+              </button>
+            </>
+          ) : (
+            <div className="conversion">
+              <strong>
+                {t(
+                  "Cannot create an equivalent URL",
+                  "Не удалось создать равнозначную ссылку",
+                )}
+              </strong>
+              <p>{reason.message}</p>
+              {reason.detail && <code>{reason.detail}</code>}
+              <button
+                className="bordered"
+                onClick={() => {
+                  P("");
+                  H(false);
+                  X(true);
+                }}
+              >
+                <Code20Regular />
+                {t("Open FetchXML", "Открыть FetchXML")}
+              </button>
+            </div>
+          )}
         </Dialog>
       )}
-      {panel === "export" && (
+      {panel === "export" && snapshot && review && (
+        <Dialog
+          title={t("Review Excel columns", "Проверьте столбцы Excel")}
+          close={() => {
+            cancel();
+            P("");
+          }}
+        >
+          <div className="export-settings">
+            <p>
+              {t(
+                `Record IDs match. Columns requested — ${review.requested}. Visible columns returned by Dynamics — ${review.headers.length}.`,
+                `В запросе столбцов — ${review.requested}, в файле Dynamics — ${review.headers.length}. Идентификаторы всех записей совпадают.`,
+              )}
+            </p>
+            <div className="source-panel">
+              <strong>
+                {t(
+                  "Visible columns in the workbook",
+                  "Видимые столбцы в файле",
+                )}
+              </strong>
+              <ol className="export-fields">
+                {review.headers.map((name, index) => (
+                  <li key={index}>
+                    <div>
+                      <small>{index + 1}. </small>
+                      {name}
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            </div>
+            <p>
+              {t(
+                "You can save the original workbook or go back to the export settings.",
+                "Можно сохранить исходный файл Dynamics или вернуться к настройкам экспорта.",
+              )}
+            </p>
+            <div className="row">
+              <span className="spacer" />
+              <button onClick={() => setReview(undefined)}>
+                {t("Back", "Назад")}
+              </button>
+              <button
+                className="primary"
+                onClick={() => {
+                  download(
+                    snapshot.table.name + "-dynamics.xlsx",
+                    review.bytes,
+                  );
+                  setReview(undefined);
+                  P("");
+                }}
+              >
+                {t("Save original XLSX", "Сохранить исходный XLSX")}
+              </button>
+            </div>
+          </div>
+        </Dialog>
+      )}
+      {panel === "export" && snapshot && plan && !review && (
         <Dialog
           title={t("Export results", "Экспорт результатов")}
           close={() => {
@@ -1069,63 +1318,188 @@ function Editor({
             P("");
           }}
         >
-          <select
-            aria-label="Format"
-            value={format}
-            onChange={(e) => F(e.target.value)}
-          >
-            {["xlsx", "csv", "json"].map((x) => (
-              <option key={x} value={x}>
-                {x.toUpperCase()}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label="Scope"
-            value={range}
-            onChange={(e) => G(e.target.value)}
-          >
-            <option value="selected" disabled={!selected.length}>
-              {t("Selected", "Выбранные")} ({selected.length})
-            </option>
-            <option value="page">
-              {t("Current page", "Текущая страница")}
-            </option>
-            <option value="all">{t("All pages", "Все страницы")}</option>
-          </select>
-          <select
-            aria-label="Export values"
-            value={exportMode}
-            onChange={(e) => A(e.target.value as Mode)}
-          >
-            {["formatted", "raw", "both"].map((x) => (
-              <option key={x} value={x}>
-                {t(
-                  x,
-                  (
-                    {
-                      formatted: "Форматированные",
-                      raw: "Исходные",
-                      both: "Оба вида",
-                    } as Record<string, string>
-                  )[x],
+          <div className="export-settings">
+            <div className="view-modes">
+              <button
+                disabled={busy}
+                aria-pressed={!forImport}
+                onClick={() => {
+                  setForImport(false);
+                  partialSet("");
+                }}
+              >
+                <Table20Regular />
+                {t("Standard export", "Обычный экспорт")}
+              </button>
+              <button
+                disabled={busy}
+                aria-pressed={forImport}
+                onClick={() => {
+                  setForImport(true);
+                  partialSet("");
+                }}
+              >
+                <ArrowDownload20Regular />
+                {t("For Dynamics import", "Для импорта в Dynamics")}
+              </button>
+            </div>
+            {forImport && restriction ? (
+              <div className="export-warning" role="alert">
+                {excelMessage(restriction, t)}
+              </div>
+            ) : (
+              <>
+                {!forImport && (
+                  <label>
+                    {t("Format", "Формат")}
+                    <select
+                      disabled={busy}
+                      aria-label="Format"
+                      value={format}
+                      onChange={(e) => F(e.target.value)}
+                    >
+                      {["xlsx", "csv", "json"].map((x) => (
+                        <option key={x} value={x}>
+                          {x.toUpperCase()}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                 )}
-              </option>
-            ))}
-          </select>
-          {busy && (
-            <>
-              <progress />
-              {progress}
-            </>
-          )}
-          {partial && <p>{partial}</p>}
-          <button
-            className="primary"
-            onClick={() => (busy ? cancel() : exportFile())}
-          >
-            {busy ? t("Cancel", "Отмена") : t("Download", "Скачать")}
-          </button>
+                <label>
+                  {t("Records", "Записи")}
+                  <select
+                    disabled={busy}
+                    aria-label="Scope"
+                    value={range}
+                    onChange={(e) => {
+                      G(e.target.value);
+                      partialSet("");
+                    }}
+                  >
+                    <option value="selected" disabled={!selected.length}>
+                      {t("Selected", "Выбранные")} ({selected.length})
+                    </option>
+                    <option value="page">
+                      {t("Current page", "Текущая страница")} (
+                      {snapshot.page.rows.length})
+                    </option>
+                    <option value="all">
+                      {t("All pages", "Все страницы")}
+                    </option>
+                  </select>
+                </label>
+                {forImport ? (
+                  <>
+                    <div className="source-panel">
+                      <strong>
+                        {t("Columns in Excel", "Столбцы в Excel")} (
+                        {plan.fields.length})
+                      </strong>
+                      <ul className="export-fields">
+                        {plan.preview.map((field) => {
+                          const q = snapshot.query;
+                          const link =
+                            q && field.source
+                              ? links(q).find((l) => l.alias === field.source)
+                              : undefined;
+                          const source =
+                            link && q
+                              ? linkLabel(
+                                  { q, meta, tables, logical: false },
+                                  link,
+                                )
+                              : snapshot.table.label;
+                          return (
+                            <li key={field.key} title={field.key}>
+                              <div>
+                                <small>{source} · </small>
+                                {field.label}
+                              </div>
+                              <span
+                                className={field.editable ? "editable" : ""}
+                              >
+                                {field.editable
+                                  ? t("Editable", "Можно менять")
+                                  : t("For reference", "Для справки")}
+                              </span>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                    <p>
+                      {plan.preview.some((field) => field.editable)
+                        ? t(
+                            "Only editable fields on the primary record can be updated. Keep the headers and three hidden columns intact. Import the XLSX in the same environment.",
+                            "При импорте обновляются только изменяемые поля основной записи. Сохраните заголовки и три скрытых столбца. Импортируйте XLSX в той же среде.",
+                          )
+                        : t(
+                            "All selected columns are for reference. Add an editable field from the primary table to update records.",
+                            "Все выбранные поля выгружаются для справки. Чтобы обновить записи, добавьте изменяемое поле основной таблицы.",
+                          )}
+                    </p>
+                  </>
+                ) : (
+                  <label>
+                    {t("Values", "Значения")}
+                    <select
+                      disabled={busy}
+                      aria-label="Export values"
+                      value={exportMode}
+                      onChange={(e) => A(e.target.value as Mode)}
+                    >
+                      {["formatted", "raw", "both"].map((x) => (
+                        <option key={x} value={x}>
+                          {t(
+                            x,
+                            (
+                              {
+                                formatted: "Форматированные",
+                                raw: "Исходные",
+                                both: "Оба вида",
+                              } as Record<string, string>
+                            )[x],
+                          )}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+              </>
+            )}
+            {busy && (
+              <div className="row" role="status">
+                <progress />
+                {forImport
+                  ? t("Preparing workbook…", "Подготовка файла…")
+                  : null}{" "}
+                {progress || ""}
+              </div>
+            )}
+            {partial && (
+              <div className="export-warning" role="alert">
+                {partial}
+              </div>
+            )}
+            <div className="row">
+              <span className="spacer" />
+              {!busy && (
+                <button onClick={() => P("")}>{t("Cancel", "Отмена")}</button>
+              )}
+              <button
+                className="primary"
+                disabled={!busy && forImport && !!restriction}
+                onClick={() => (busy ? cancel() : exportFile())}
+              >
+                {busy
+                  ? t("Cancel", "Отмена")
+                  : forImport
+                    ? t("Download XLSX", "Скачать XLSX")
+                    : t("Download", "Скачать")}
+              </button>
+            </div>
+          </div>
         </Dialog>
       )}
     </article>

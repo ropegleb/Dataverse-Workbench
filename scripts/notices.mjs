@@ -11,6 +11,12 @@ for (const [folder, pkg] of Object.entries(packages)) {
     .find((s) => /^licen[cs]e(\.|$)/i.test(s));
   let text;
   if (license) text = fs.readFileSync(folder + "/" + license, "utf8");
+  // The npm tarball omits https://github.com/lddubeau/saxes/blob/v6.0.0/LICENSE
+  else if (name === "saxes" && pkg.version === "6.0.0")
+    text = fs.readFileSync(
+      new URL("./saxes-LICENSE.txt", import.meta.url),
+      "utf8",
+    );
   else if (pkg.license === "MIT") {
     const owner = name.startsWith("embla-carousel")
       ? "David Jerleke"

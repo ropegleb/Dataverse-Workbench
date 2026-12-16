@@ -1,3 +1,6 @@
+import { none, multi, relative, ops, fiscalPairs } from "./operators";
+export { none, multi, relative, ops } from "./operators";
+export { odata } from "./odata";
 import { DOMParser, type Element as El } from "@xmldom/xmldom";
 import {
   identifier,
@@ -6,7 +9,6 @@ import {
   lookupType,
   type Table,
   type Meta,
-  type Field,
   type Relation,
 } from "../types";
 export type Condition = {
@@ -22,6 +24,9 @@ export type Link = Source & {
   from: string;
   to: string;
   outer: boolean;
+  exists?: boolean;
+  exclude?: boolean;
+  visible?: string;
   via?: Relation["via"];
 };
 export type Column = {
@@ -32,7 +37,13 @@ export type Column = {
   date?: string;
 };
 export type Sort = { key: string; desc: boolean };
+// Dataverse includes these attributes on saved views. They describe the
+// originating view, independently of the filters and projected fields.
+const viewAttributes = ["version", "output-format", "mapping"] as const;
 export type Query = Source & {
+  // Projection-only lookup joins stay independent of the filter editor.
+  lookups?: Link[];
+  viewAttributes?: Partial<Record<(typeof viewAttributes)[number], string>>;
   columns: Column[];
   orders: Sort[];
   distinct: boolean;
@@ -51,8 +62,116 @@ export const fresh = (t: Table): Query => ({
 });
 export const key = (c: Column) =>
   c.alias || (c.source ? c.source + "." : "") + c.name;
-export const links = (s: Source): Link[] =>
-  s.links.flatMap((l) => [l, ...links(l)]);
+export const links = (s: Source & { lookups?: Link[] }): Link[] => [
+  ...s.links.flatMap((l) => [l, ...links(l)]),
+  ...(s.lookups ?? []),
+];
+
+const lookupAlias = (to: string, name: string) =>
+  "wb_lookup_" + to + "_" + name;
+
+export function lookupJoin(q: Query, r: Relation) {
+  if (r.kind !== "N:1" || !r.from || !r.to || r.via)
+    throw Error("Invalid lookup");
+  const existing = q.lookups?.find(
+    (l) => l.to === r.to && l.name === r.table && l.from === r.from,
+  );
+  if (existing) return existing;
+  const base = lookupAlias(r.to, r.table);
+  let alias = base;
+  const used = new Set(links(q).map((l) => l.alias));
+  for (let n = 2; used.has(alias); n++) alias = base + "_" + n;
+  const link: Link = {
+    alias,
+    name: r.table,
+    to: r.to,
+    from: r.from,
+    outer: true,
+    filter: group(),
+    links: [],
+  };
+  (q.lookups ??= []).push(link);
+  return link;
+}
+
+export function pruneLookups(q: Query) {
+  if (!q.lookups) return;
+  q.lookups = q.lookups.filter((l) =>
+    q.columns.some((c) => c.source === l.alias),
+  );
+  if (!q.lookups.length) delete q.lookups;
+}
+
+function restoreLookups(q: Query) {
+  // Edited links with predicates or nested joins must remain visible in Filters.
+  const managed = q.links.filter((l) => {
+    const base = lookupAlias(l.to, l.name);
+    return (
+      l.outer &&
+      !l.via &&
+      !l.links.length &&
+      !l.filter.items.length &&
+      (l.alias === base ||
+        (l.alias.startsWith(base + "_") &&
+          /^\d+$/.test(l.alias.slice(base.length + 1)))) &&
+      q.columns.some((c) => c.source === l.alias) &&
+      !linkUsage(q, l).filters
+    );
+  });
+  if (managed.length) {
+    q.lookups = managed;
+    q.links = q.links.filter((l) => !managed.includes(l));
+  }
+}
+// A filter-only subtree can constrain the query but cannot expose its columns.
+export const projectedLinks = (s: Source): Link[] =>
+  s.links.flatMap((l) =>
+    l.exists || l.exclude ? [] : [l, ...projectedLinks(l)],
+  );
+
+// A column on a nested table needs every relationship on its path to return rows.
+export function linkPaths(s: Source, path: Link[] = []): Link[][] {
+  return s.links.flatMap((l) => {
+    const next = [...path, l];
+    return [next, ...linkPaths(l, next)];
+  });
+}
+export function requiredJoins(q: Query) {
+  const sources = new Set(q.columns.map((c) => c.source));
+  return new Set(
+    linkPaths(q)
+      .filter((path) => sources.has(path.at(-1)!.alias))
+      .flat()
+      .filter((l) => l.exists),
+  );
+}
+
+export function linkUsage(q: Query, link: Link) {
+  const aliases = new Set([link, ...links(link)].map((l) => l.alias));
+  function referenced(g: Group): boolean {
+    return g.items.some((item) =>
+      "items" in item
+        ? referenced(item)
+        : !!item.entity && aliases.has(item.entity),
+    );
+  }
+  return {
+    columns: q.columns.some((c) => c.source && aliases.has(c.source)),
+    orders: q.orders.some(
+      (o) => o.key.includes(".") && aliases.has(o.key.split(".")[0]),
+    ),
+    filters: [q, ...links(q)].some((s) => referenced(s.filter)),
+  };
+}
+function invalidExists(q: Query) {
+  return links(q).some(
+    (l) =>
+      (l.exists || l.exclude) &&
+      (l.outer ||
+        (l.exists && l.exclude) ||
+        Object.values(linkUsage(q, l)).some(Boolean)),
+  );
+}
 export function resolve(
   q: Query,
   meta: Catalog,
@@ -63,54 +182,6 @@ export function resolve(
     ? links(q).find((l) => l.alias === source)?.name
     : q.name;
   return table ? meta[table]?.fields.find((f) => f.name === name) : undefined;
-}
-export const none = [
-  "null",
-  "not-null",
-  "eq-userid",
-  "ne-userid",
-  "today",
-  "yesterday",
-  "tomorrow",
-  "this-month",
-  "last-month",
-  "this-year",
-];
-export const multi = [
-  "in",
-  "not-in",
-  "between",
-  "not-between",
-  "contain-values",
-  "not-contain-values",
-];
-export const relative = ["last-x-days", "next-x-days", "olderthan-x-months"];
-export function ops(t: string) {
-  let list = ["eq", "ne"];
-  if (t === "DateTime")
-    list = [
-      "eq",
-      "ne",
-      "on",
-      "on-or-before",
-      "on-or-after",
-      "gt",
-      "lt",
-      "ge",
-      "le",
-      "between",
-      ...relative,
-      ...none.slice(4),
-    ];
-  else if (numeric(t))
-    list.push("gt", "lt", "ge", "le", "between", "not-between", "in", "not-in");
-  else if (t === "MultiSelectPicklist")
-    list = ["contain-values", "not-contain-values"];
-  else if (lookupType(t)) list.push("eq-userid", "ne-userid", "in", "not-in");
-  else if (["String", "Memo", "EntityName"].includes(t))
-    list.push("like", "not-like", "begins-with", "ends-with", "in", "not-in");
-  else if (t !== "Boolean") list.push("in", "not-in");
-  return [...list, "null", "not-null"];
 }
 export const aggregates = (t: string) => [
   "group",
@@ -146,6 +217,8 @@ export function validate(q: Query, meta: Catalog) {
     new Set(names).size !== names.length
   )
     throw Error("Alias");
+  if (invalidExists(q))
+    throw Error("EXISTS / NOT ANY cannot return linked columns");
   if (
     !q.columns.length ||
     new Set(q.columns.map(key)).size !== q.columns.length
@@ -180,7 +253,8 @@ export function validate(q: Query, meta: Catalog) {
       if (none.includes(op)) continue;
       if (
         !values.length ||
-        (op.includes("between") && values.length !== 2) ||
+        ((op.includes("between") || fiscalPairs.includes(op)) &&
+          values.length !== 2) ||
         (!multi.includes(op) && values.length !== 1)
       )
         throw Error(field);
@@ -188,12 +262,13 @@ export function validate(q: Query, meta: Catalog) {
         if (!v.trim() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(v))
           throw Error(field);
         if (relative.includes(op)) {
-          if (!/^[1-9]\d*$/.test(v)) throw Error(field);
+          if (!/^[1-9]\d*$/.test(v) || !Number.isSafeInteger(+v))
+            throw Error(field);
           continue;
         }
         if (
           (lookupType(f.type) || f.type === "Uniqueidentifier") &&
-          !guid.test(v)
+          !guid.test(v.replace(/^\{([^{}]+)\}$/, "$1"))
         )
           throw Error(field);
         if (f.type === "Boolean" && !/^(0|1|true|false)$/.test(v))
@@ -292,38 +367,52 @@ export function compile(q: Query) {
             " />",
         );
       }
-    filter(s.filter, i);
-    for (const l of s.links) {
-      const join = attr("link-type", l.outer ? "outer" : "inner");
-      if (l.via)
-        line(
-          i,
-          "<link-entity" +
-            attr("name", l.via.table) +
-            attr("from", l.via.left) +
-            attr("to", l.to) +
-            join +
-            ' intersect="true">',
-        );
-      const j = l.via ? i + 1 : i;
+    // Anti-joins always restrict the parent, even when its field criteria use OR.
+    const excluded = s.links.filter((l) => l.exclude);
+    if (excluded.length) {
+      line(i, '<filter type="and">');
+      filter(s.filter, i + 1);
+      for (const l of excluded) writeLink(l, i + 1);
+      line(i, "</filter>");
+    } else filter(s.filter, i);
+    for (const l of s.links) if (!l.exclude) writeLink(l, i);
+    if (s === q) for (const l of q.lookups ?? []) writeLink(l, i);
+  }
+  function writeLink(l: Link, i: number) {
+    const join = attr(
+      "link-type",
+      l.exclude ? "not any" : l.exists ? "exists" : l.outer ? "outer" : "inner",
+    );
+    if (l.via)
       line(
-        j,
+        i,
         "<link-entity" +
-          attr("name", l.name) +
-          attr("from", l.from) +
-          attr("to", l.via?.right || l.to) +
-          attr("alias", l.alias) +
+          attr("name", l.via.table) +
+          attr("from", l.via.left) +
+          attr("to", l.to) +
           join +
-          ">",
+          ' intersect="true">',
       );
-      source(l, j + 1, l.alias);
-      line(j, "</link-entity>");
-      if (l.via) line(i, "</link-entity>");
-    }
+    const j = l.via ? i + 1 : i;
+    line(
+      j,
+      "<link-entity" +
+        attr("name", l.name) +
+        attr("from", l.from) +
+        attr("to", l.via?.right || l.to) +
+        attr("alias", l.alias) +
+        attr("visible", l.visible) +
+        (l.via && (l.exists || l.exclude) ? attr("link-type", "inner") : join) +
+        ">",
+    );
+    source(l, j + 1, l.alias);
+    line(j, "</link-entity>");
+    if (l.via) line(i, "</link-entity>");
   }
   line(
     0,
     "<fetch" +
+      viewAttributes.map((k) => attr(k, q.viewAttributes?.[k])).join("") +
       (q.aggregate ? ' aggregate="true"' : "") +
       (q.distinct ? ' distinct="true"' : "") +
       ">",
@@ -342,7 +431,24 @@ const get = (e: El, a: string) => e.getAttribute(a) || "";
 function children(e: El) {
   return Array.from(e.childNodes).filter((n) => n.nodeType === 1) as El[];
 }
+// Only remove provenance attributes on the opening fetch tag. Preserve even
+// XML-only queries byte for byte elsewhere, including embedded literal text.
+export function withoutViewIds(xml: string) {
+  return xml.replace(
+    /^(\s*(?:<\?xml[^?]*\?>\s*)?<fetch\b)((?:"[^"]*"|'[^']*'|[^"'<>])*)(?=>)/,
+    (_tag, head: string, attrs: string) =>
+      head +
+      attrs.replace(
+        /"[^"]*"|'[^']*'|\s+(?:savedqueryid|userqueryid)\s*=\s*(?:"[^"]*"|'[^']*')/g,
+        (part) =>
+          part.trimStart().startsWith("'") || part.trimStart().startsWith('"')
+            ? part
+            : "",
+      ),
+  );
+}
 function root(xml: string) {
+  xml = withoutViewIds(xml);
   if (xml.length > 500000 || /<!|<\?(?!xml\s)/i.test(xml))
     throw Error("Unsafe XML");
   const e = new DOMParser({
@@ -359,6 +465,28 @@ function root(xml: string) {
   )
     throw Error('Expected <fetch><entity name="…">');
   return e;
+}
+// Indent element boundaries without rewriting conditions, lookup annotations
+// or whitespace inside <value> elements.
+export function formatView(xml: string) {
+  const fetch = root(xml);
+  function indent(element: El, depth: number) {
+    const nodes = children(element);
+    if (!nodes.length) return;
+    const doc = element.ownerDocument!;
+    for (const node of Array.from(element.childNodes)) {
+      if (node.nodeType === 3 && !node.textContent?.trim())
+        element.removeChild(node);
+    }
+    const prefix = "\n" + "  ".repeat(depth);
+    for (const child of nodes) {
+      element.insertBefore(doc.createTextNode(prefix + "  "), child);
+      indent(child, depth + 1);
+    }
+    element.appendChild(doc.createTextNode(prefix));
+  }
+  indent(fetch, 0);
+  return fetch.toString();
 }
 export function parse(xml: string): {
   name: string;
@@ -385,16 +513,17 @@ export function parse(xml: string): {
       if (n.nodeType === 3 && n.textContent?.trim() && e.tagName !== "value")
         unsupported(e.tagName);
   }
-  function readGroup(e: El): Group {
+  function readGroup(e: El, nodes = children(e)): Group {
     allow(e, "type");
     if (!["", "and", "or"].includes(get(e, "type"))) unsupported("type");
     return {
       logic: get(e, "type") === "or" ? "or" : "and",
-      items: children(e).map((x) => {
+      items: nodes.map((x) => {
         if (x.tagName === "filter") return readGroup(x);
         if (x.tagName !== "condition") unsupported(x.tagName);
         allow(x, "attribute operator value entityname uiname uitype");
-        const op = get(x, "operator");
+        const token = get(x, "operator");
+        const op = token === "neq" ? "ne" : token;
         if (
           ![
             "String",
@@ -425,6 +554,51 @@ export function parse(xml: string): {
         };
       }),
     };
+  }
+  function readLink(s: Source, x: El, exclude = false) {
+    allow(x, "name from to alias link-type intersect visible");
+    const n = get(x, "name");
+    const via = bool(x, "intersect");
+    const exists = get(x, "link-type") === "exists";
+    const node = via ? children(x)[0] : x;
+    if (
+      via &&
+      (children(x).length !== 1 ||
+        node.tagName !== "link-entity" ||
+        get(node, "link-type") !==
+          (exists || exclude ? "inner" : get(x, "link-type")) ||
+        get(x, "alias") ||
+        x.hasAttribute("visible"))
+    )
+      unsupported("intersect");
+    if (via) allow(node, "name from to alias link-type visible");
+    const a = get(node, "alias");
+    if (
+      !a ||
+      !(exclude && !via
+        ? get(node, "link-type") === "not any"
+        : ["", "outer", "inner", "exists"].includes(get(node, "link-type"))) ||
+      !get(node, "from") ||
+      !get(node, "to")
+    )
+      unsupported("link-entity");
+    const l: Link = {
+      name: get(node, "name"),
+      alias: a,
+      from: get(node, "from"),
+      to: get(x, "to"),
+      outer: get(node, "link-type") === "outer",
+      ...(exists ? { exists: true } : {}),
+      ...(exclude ? { exclude: true } : {}),
+      visible: get(node, "visible") || undefined,
+      links: [],
+      filter: group(),
+      via: via
+        ? { table: n, left: get(x, "from"), right: get(node, "to") }
+        : undefined,
+    };
+    s.links.push(l);
+    read(l, node, a);
   }
   function read(s: Source, e: El, alias?: string) {
     let filtered = false;
@@ -464,54 +638,43 @@ export function parse(xml: string): {
           desc: bool(x, "descending"),
         });
       } else if (x.tagName === "filter" && !filtered) {
-        s.filter = readGroup(x);
+        const nodes = children(x);
+        const anti = nodes.filter(
+          (n) =>
+            n.tagName === "link-entity" && get(n, "link-type") === "not any",
+        );
+        if (anti.length && get(x, "type") === "or")
+          unsupported("OR with not any");
+        const rest = nodes.filter((n) => !anti.includes(n));
+        const fields = readGroup(x, rest);
+        s.filter =
+          anti.length && fields.items.length === 1 && "items" in fields.items[0]
+            ? fields.items[0]
+            : fields;
+        for (const node of anti) readLink(s, node, true);
         filtered = true;
       } else if (x.tagName === "link-entity") {
-        allow(x, "name from to alias link-type intersect");
-        const via = bool(x, "intersect");
-        const node = via ? children(x)[0] : x;
-        if (
-          via &&
-          (children(x).length !== 1 ||
-            node.tagName !== "link-entity" ||
-            get(node, "link-type") !== get(x, "link-type") ||
-            get(x, "alias"))
-        )
-          unsupported("intersect");
-        if (via) allow(node, "name from to alias link-type");
-        const a = get(node, "alias");
-        if (
-          !a ||
-          !["", "outer", "inner"].includes(get(node, "link-type")) ||
-          !get(node, "from") ||
-          !get(node, "to")
-        )
-          unsupported("link-entity");
-        const l: Link = {
-          name: get(node, "name"),
-          alias: a,
-          from: get(node, "from"),
-          to: get(x, "to"),
-          outer: get(node, "link-type") === "outer",
-          links: [],
-          filter: group(),
-          via: via
-            ? { table: n, left: get(x, "from"), right: get(node, "to") }
-            : undefined,
-        };
-        s.links.push(l);
-        read(l, node, a);
+        readLink(s, x);
       } else unsupported(x.tagName);
     }
   }
   try {
-    allow(r, "version mapping output-format distinct aggregate");
+    allow(
+      r,
+      viewAttributes.join(" ") + " distinct aggregate savedqueryid userqueryid",
+    );
+    for (const k of viewAttributes) {
+      if (r.hasAttribute(k)) (q.viewAttributes ??= {})[k] = get(r, k);
+    }
     if (get(r, "output-format") && get(r, "output-format") !== "xml-platform")
       unsupported("output-format");
     if (get(r, "mapping") && get(r, "mapping") !== "logical")
       unsupported("mapping");
     allow(entity, "name");
     read(q, entity);
+    restoreLookups(q);
+    if (invalidExists(q))
+      unsupported("EXISTS / NOT ANY cannot return linked columns");
     if (!q.columns.length) unsupported("all attributes");
     if (
       q.columns.some(
@@ -543,6 +706,7 @@ export function paged(
   count: number,
   cookie?: string,
 ) {
+  xml = withoutViewIds(xml);
   const r = root(xml);
   if (get(children(r)[0], "name") !== t.name) throw Error("Table");
   if (["top", "count", "page", "paging-cookie"].some((k) => r.hasAttribute(k)))
@@ -565,79 +729,4 @@ export function paged(
     }
   }
   return r.toString();
-}
-export function odata(origin: string, t: Table, q: Query, m: Catalog) {
-  validate(q, m);
-  if (!identifier.test(t.set) || t.name !== q.name) throw Error("Entity set");
-  if (
-    q.aggregate ||
-    q.distinct ||
-    q.links.length ||
-    q.columns.some((c) => c.alias)
-  )
-    throw Error("aggregate / distinct / link / alias");
-  const field = (name: string) => resolve(q, m, name)!;
-  const prop = (name: string) =>
-    lookupType(field(name).type) ? "_" + name + "_value" : name;
-  function condition(c: Condition | Group): string {
-    if ("items" in c && !c.items.length) throw Error("Empty filter");
-    if ("items" in c)
-      return "(" + c.items.map(condition).join(" " + c.logic + " ") + ")";
-    const f: Field = field(c.field),
-      p = prop(c.field);
-    if (["null", "not-null"].includes(c.op))
-      return p + (c.op === "null" ? " eq null" : " ne null");
-    if (
-      !["eq", "ne", "gt", "lt", "ge", "le"].includes(c.op) ||
-      f.type === "DateTime" ||
-      c.entity
-    )
-      throw Error(c.field + " / " + c.op);
-    if (
-      !numeric(f.type) &&
-      !lookupType(f.type) &&
-      ![
-        "Boolean",
-        "String",
-        "Memo",
-        "Uniqueidentifier",
-        "State",
-        "Status",
-        "Picklist",
-      ].includes(f.type)
-    )
-      throw Error(f.type);
-    const v = c.values[0];
-    const literal =
-      f.type === "Boolean"
-        ? String(v === "1" || v === "true")
-        : numeric(f.type) ||
-            lookupType(f.type) ||
-            ["State", "Status", "Picklist", "Uniqueidentifier"].includes(f.type)
-          ? v
-          : "'" + v.replaceAll("'", "''") + "'";
-    if (c.op === "ne") throw Error("ne / null semantics");
-    return p + " " + c.op + " " + literal;
-  }
-  const parts = [
-    "$select=" +
-      [...new Set([...q.columns.map((c) => prop(c.name)), t.key])].join(","),
-  ];
-  if (q.filter.items.length)
-    parts.push(
-      "$filter=" +
-        encodeURIComponent(condition(q.filter)).replaceAll("'", "%27"),
-    );
-  if (q.orders.length)
-    parts.push(
-      "$orderby=" +
-        q.orders
-          .map((o) => {
-            if (lookupType(field(o.key).type) || field(o.key).options?.length)
-              throw Error(o.key);
-            return prop(o.key) + (o.desc ? "%20desc" : "%20asc");
-          })
-          .join(","),
-    );
-  return origin + "/api/data/v9.2/" + t.set + "?" + parts.join("&");
 }

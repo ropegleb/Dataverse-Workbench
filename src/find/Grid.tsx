@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
+import { calculationName, dateName } from "./summary";
 import { getCoreRowModel, useReactTable } from "@tanstack/react-table";
 import {
   ArrowDownload20Regular,
@@ -6,7 +7,7 @@ import {
   ArrowDown16Regular,
   ChevronLeft16Regular,
   ChevronRight16Regular,
-  Copy16Regular,
+  Link16Regular,
   Open16Regular,
   Pin16Regular,
   Table20Regular,
@@ -22,8 +23,10 @@ import {
   type Table,
   type Row,
 } from "../types";
-import { Dialog, useT } from "../ui";
-import { key, resolve, type Query, type Catalog } from "./query";
+import { recordTarget } from "./record";
+import { CopyButton, Dialog, useT } from "../ui";
+import { key, links, resolve, type Query, type Catalog } from "./query";
+import { linkLabel } from "./Related";
 import { cell } from "./export";
 export type Snapshot = {
   page: Page;
@@ -46,6 +49,7 @@ export function keysOf(s: Snapshot) {
       ];
 }
 type Props = {
+  tables: Table[];
   s?: Snapshot;
   meta: Catalog;
   stale: boolean;
@@ -64,6 +68,7 @@ type Props = {
   setLogical: (v: boolean) => void;
 };
 export default function Grid({
+  tables,
   s,
   meta,
   stale,
@@ -81,6 +86,7 @@ export default function Grid({
   logical,
   setLogical,
 }: Props) {
+  const modeGroup = useId();
   const t = useT(),
     [prefs, P] = useState(false),
     [preview, V] = useState<{ row: Row; k: string }>(),
@@ -92,8 +98,20 @@ export default function Grid({
     const c = q?.columns.find((c) => key(c) === k);
     return c && q ? resolve(q, meta, c.name, c.source) : undefined;
   };
-  const label = (k: string) =>
-    logical || q?.aggregate ? k : field(k)?.label || k;
+  const label = (k: string) => {
+    if (logical) return k;
+    const c = q?.columns.find((c) => key(c) === k);
+    const source =
+      c?.source && q ? links(q).find((l) => l.alias === c.source) : undefined;
+    const name =
+      (source && q
+        ? linkLabel({ q, tables, logical, meta }, source) + " · "
+        : "") + (field(k)?.label || k);
+    if (!c?.fn) return name;
+    if (c.fn === "group")
+      return name + (c.date ? " · " + dateName(c.date, t) : "");
+    return calculationName(c.fn, t) + (c.fn === "count" ? "" : " · " + name);
+  };
   const table = useReactTable<Row>({
     columns: keys.map((k, i) => ({
       id: k,
@@ -108,9 +126,11 @@ export default function Grid({
               ? 210
               : i === 0
                 ? 226
-                : numeric(field(k)?.type || "")
-                  ? 168
-                  : 166,
+                : q?.columns.find((c) => key(c) === k)?.source
+                  ? 240
+                  : numeric(field(k)?.type || "")
+                    ? 168
+                    : 166,
       minSize: 90,
     })),
     data: rows,
@@ -123,27 +143,25 @@ export default function Grid({
     V(undefined);
   }, [s]);
   const selected = table.getSelectedRowModel().rows.map((r) => r.original);
-  const url = (r: Row) =>
-    s &&
-    q &&
-    !q.aggregate &&
-    (!q.distinct ||
-      q.columns.some((c) => c.name === s.table.key && !c.source && !c.alias)) &&
-    !q.columns.some((c) => c.alias === s.table.key) &&
-    guid.test(String(r[s.table.key]))
-      ? origin +
-        "/main.aspx?pagetype=entityrecord&etn=" +
-        s.table.name +
-        "&id=" +
-        r[s.table.key]
-      : "";
+  const targets = rows.map((row) => s && recordTarget(origin, s.table, q, row));
+  const actions = targets.some(Boolean);
+  const railWidth = actions ? 132 : 42;
+  const primaryKeys = new Set(
+    q?.columns.filter((c) => !c.source && c.name === s?.table.primary).map(key),
+  );
+  const openLabel = t("Open record", "Открыть запись");
+  const modeLabels = {
+    formatted: t("Formatted", "Форматированные"),
+    raw: t("Raw", "Исходные"),
+    both: t("Both", "Оба вида"),
+  };
   const first = s ? (s.index - 1) * s.size : 0;
   const pin = (id: string) => {
     const c = table.getColumn(id)!;
     return c.getIsPinned()
       ? {
           position: "sticky" as const,
-          left: 42 + c.getStart("left"),
+          left: railWidth + c.getStart("left"),
           zIndex: 2,
           boxShadow: "1px 0 var(--line)",
         }
@@ -169,58 +187,56 @@ export default function Grid({
             {t("Changed · run again", "Изменено · повторите поиск")}
           </small>
         )}
-        {selected.length > 0 && (
-          <button
-            disabled={!selected.every(url)}
-            onClick={() =>
-              copy(selected.map((r) => r[s!.table.key]).join("\n"))
-            }
-          >
-            <Copy16Regular />
-            IDs ({selected.length})
-          </button>
-        )}
         <span className="spacer" />
-        <label className="switch">
-          <input
-            type="checkbox"
-            checked={logical}
-            onChange={() => {
-              setLogical(!logical);
-              setMode(logical ? "formatted" : "both");
-            }}
-          />
-          {t("Technical", "Технический вид")}
-        </label>
-        <select
-          aria-label="Values"
-          value={mode}
-          onChange={(e) => setMode(e.target.value as Mode)}
-        >
-          <option value="formatted">{t("Formatted", "Форматированные")}</option>
-          <option value="raw">{t("Raw", "Исходные")}</option>
-          <option value="both">{t("Both", "Оба вида")}</option>
-        </select>
-        <button
-          title={t("Display columns", "Показать столбцы")}
-          disabled={!keys.length}
-          onClick={() => P(true)}
-        >
-          <TableSettings20Regular />
-        </button>
-        <button
-          disabled={!rows.length || busy}
-          onClick={() => exportRows(selected)}
-        >
-          <ArrowDownload20Regular />
-          {t("Export", "Экспорт")}
-        </button>
-        <button
-          title={t("Maximize / restore", "Развернуть / свернуть")}
-          onClick={toggle}
-        >
-          {max ? <ArrowMinimize16Regular /> : <ArrowMaximize16Regular />}
-        </button>
+        <div className="row result-controls">
+          <label className="switch">
+            <input
+              type="checkbox"
+              checked={logical}
+              onChange={() => setLogical(!logical)}
+            />
+            {t("Technical", "Технический вид")}
+          </label>
+          <div
+            className="value-modes"
+            role="radiogroup"
+            aria-label={t("Values", "Отображение значений")}
+          >
+            {(["formatted", "raw", "both"] as const).map((value) => (
+              <label key={value}>
+                <input
+                  className="visually-hidden"
+                  type="radio"
+                  name={modeGroup}
+                  value={value}
+                  checked={mode === value}
+                  onChange={() => setMode(value)}
+                />
+                {modeLabels[value]}
+              </label>
+            ))}
+          </div>
+          <button
+            title={t("Display columns", "Показать столбцы")}
+            disabled={!keys.length}
+            onClick={() => P(true)}
+          >
+            <TableSettings20Regular />
+          </button>
+          <button
+            disabled={!rows.length || busy}
+            onClick={() => exportRows(selected)}
+          >
+            <ArrowDownload20Regular />
+            {t("Export", "Экспорт")}
+          </button>
+          <button
+            title={t("Maximize / restore", "Развернуть / свернуть")}
+            onClick={toggle}
+          >
+            {max ? <ArrowMinimize16Regular /> : <ArrowMaximize16Regular />}
+          </button>
+        </div>
       </div>
       <div className="scroll" key={s?.index || 0}>
         {!rows.length ? (
@@ -246,40 +262,65 @@ export default function Grid({
             </span>
           </div>
         ) : (
-          <table style={{ width: table.getTotalSize() + 42 }}>
+          <table style={{ width: table.getTotalSize() + railWidth }}>
             <thead>
               <tr>
-                <th style={{ width: 42 }}>
-                  <input
-                    aria-label="Select all"
-                    type="checkbox"
-                    checked={table.getIsAllRowsSelected()}
-                    onChange={table.getToggleAllRowsSelectedHandler()}
-                  />
+                <th style={{ width: railWidth }}>
+                  <div className="record-tools">
+                    <input
+                      aria-label={t("Select all", "Выбрать все")}
+                      type="checkbox"
+                      checked={table.getIsAllRowsSelected()}
+                      onChange={table.getToggleAllRowsSelectedHandler()}
+                    />
+                    {actions && <span>{t("Record", "Запись")}</span>}
+                  </div>
                 </th>
                 {table.getHeaderGroups()[0]?.headers.map((h) => {
                   const k = h.column.id,
+                    fieldName = q?.columns.find((c) => key(c) === k)?.name ?? k,
                     i = q?.orders.findIndex((o) => o.key === k) ?? -1;
                   return (
                     <th
                       className={numeric(field(k)?.type || "") ? "number" : ""}
                       key={k}
-                      style={{ width: h.getSize(), ...pin(k) }}
+                      style={{
+                        width: h.column.getIsLastColumn()
+                          ? undefined
+                          : h.getSize(),
+                        ...pin(k),
+                      }}
                     >
-                      <button
-                        title={k + " · Shift + click"}
-                        disabled={!q || stale}
-                        onClick={(e) => sort(k, e.shiftKey)}
-                      >
-                        <span>{label(k)}</span>
-                        {i >= 0 &&
-                          (q!.orders[i].desc ? (
-                            <ArrowDown16Regular />
-                          ) : (
-                            <ArrowUp16Regular />
-                          ))}
-                        {i >= 0 && q!.orders.length > 1 && i + 1}
-                      </button>
+                      <div className="row header-content">
+                        <button
+                          className="sort-field"
+                          title={k + " · Shift + click"}
+                          disabled={!q || stale}
+                          onClick={(e) => sort(k, e.shiftKey)}
+                        >
+                          <span>{label(k)}</span>
+                          {i >= 0 &&
+                            (q!.orders[i].desc ? (
+                              <ArrowDown16Regular />
+                            ) : (
+                              <ArrowUp16Regular />
+                            ))}
+                          {i >= 0 && q!.orders.length > 1 && i + 1}
+                        </button>
+                        <CopyButton
+                          text={fieldName}
+                          label={
+                            (q
+                              ? t("Copy field name", "Скопировать имя поля")
+                              : t(
+                                  "Copy result key",
+                                  "Скопировать ключ результата",
+                                )) +
+                            " · " +
+                            fieldName
+                          }
+                        />
+                      </div>
                       <div
                         role="separator"
                         tabIndex={0}
@@ -302,63 +343,109 @@ export default function Grid({
               </tr>
             </thead>
             <tbody>
-              {table.getRowModel().rows.map((r) => (
-                <tr key={r.id} className={r.getIsSelected() ? "selected" : ""}>
-                  <td>
-                    <input
-                      type="checkbox"
-                      aria-label={"Select " + r.id}
-                      checked={r.getIsSelected()}
-                      onChange={r.getToggleSelectedHandler()}
-                    />
-                  </td>
-                  {r.getVisibleCells().map((c, i) => {
-                    const k = c.column.id,
-                      v = cell(r.original, k),
-                      display = values(k),
-                      raw = display === "raw",
-                      type = field(k)?.type || "",
-                      href = url(r.original);
-                    const text = raw ? v.detail : v.text;
-                    return (
-                      <td
-                        key={k}
-                        style={pin(k)}
-                        className={numeric(type) ? "number" : ""}
-                      >
-                        <div className="row">
-                          {i === 0 && href && (
+              {table.getRowModel().rows.map((r) => {
+                const record = targets[r.index];
+                return (
+                  <tr
+                    key={r.id}
+                    className={r.getIsSelected() ? "selected" : ""}
+                  >
+                    <td>
+                      <div className="record-tools">
+                        <input
+                          type="checkbox"
+                          aria-label={
+                            t("Select row ", "Выбрать строку ") +
+                            (first + r.index + 1)
+                          }
+                          checked={r.getIsSelected()}
+                          onChange={r.getToggleSelectedHandler()}
+                        />
+                        {record && (
+                          <>
+                            <CopyButton
+                              key={record.id}
+                              label={t("Copy GUID", "Скопировать GUID")}
+                              text={record.id}
+                            />
+                            <CopyButton
+                              key={record.href}
+                              label={t(
+                                "Copy record link",
+                                "Скопировать ссылку на запись",
+                              )}
+                              text={record.href}
+                              icon={<Link16Regular />}
+                            />
                             <a
-                              aria-label={t("Open record", "Открыть запись")}
-                              href={href}
+                              aria-label={openLabel}
+                              title={openLabel}
+                              href={record.href}
                               target="_blank"
-                              rel="noreferrer"
+                              rel="noopener noreferrer"
                             >
                               <Open16Regular />
                             </a>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                    {r.getVisibleCells().map((c) => {
+                      const k = c.column.id,
+                        v = cell(r.original, k),
+                        display = values(k),
+                        raw = display === "raw",
+                        type = field(k)?.type || "";
+                      const text = raw ? v.detail : v.text;
+                      const content = (
+                        <>
+                          <span>{text || "—"}</span>
+                          {display === "both" && v.text !== v.detail && (
+                            <small className="mono">{v.detail}</small>
                           )}
-                          <button
-                            className={
-                              "cell " +
-                              (raw || guid.test(text) ? "mono " : "") +
-                              (!raw && type === "State" && v.raw === 0
-                                ? "active"
-                                : "")
-                            }
-                            title={[v.text, v.detail].join("\n")}
-                            onClick={() => V({ row: r.original, k })}
-                          >
-                            <span>{text || "—"}</span>
-                            {display === "both" && v.text !== v.detail && (
-                              <small className="mono">{v.detail}</small>
+                        </>
+                      );
+                      const className =
+                        "cell " +
+                        (raw || guid.test(text) ? "mono " : "") +
+                        (!raw && type === "State" && v.raw === 0
+                          ? "active"
+                          : "");
+                      return (
+                        <td
+                          key={k}
+                          style={pin(k)}
+                          className={numeric(type) ? "number" : ""}
+                        >
+                          <div className="row">
+                            {record && primaryKeys.has(k) ? (
+                              <a
+                                className={className}
+                                title={openLabel + " · " + (text || record.id)}
+                                href={record.href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                {text ? content : <span>{openLabel}</span>}
+                              </a>
+                            ) : (
+                              <button
+                                className={className}
+                                title={[...new Set([v.text, v.detail])]
+                                  .filter(Boolean)
+                                  .join("\n")}
+                                onClick={() => V({ row: r.original, k })}
+                              >
+                                {content}
+                              </button>
                             )}
-                          </button>
-                        </div>
-                      </td>
-                    );
-                  })}
-                </tr>
-              ))}
+                          </div>
+                        </td>
+                      );
+                    })}
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}
@@ -375,6 +462,11 @@ export default function Grid({
                 : "")
             : ""}
         </small>
+        {selected.length > 0 && (
+          <small className="selection-count" role="status">
+            {t("Selected", "Выбрано")} · {selected.length}
+          </small>
+        )}
         <span className="spacer" />
         <small>{t("Rows per page", "Строк на странице")}</small>
         <select
@@ -453,22 +545,16 @@ export default function Grid({
       )}
       {preview && detail && (
         <Dialog title={label(preview.k)} close={() => V(undefined)}>
-          {[
-            ...new Set([
-              detail.text,
-              detail.detail,
-              String(detail.raw ?? ""),
-              url(preview.row),
-            ]),
-          ]
+          {[...new Set([detail.text, detail.detail, String(detail.raw ?? "")])]
             .filter(Boolean)
             .map((x) => (
               <div key={x} className="row">
                 <code>{x}</code>
                 <span className="spacer" />
-                <button title={t("Copy", "Копировать")} onClick={() => copy(x)}>
-                  <Copy16Regular />
-                </button>
+                <CopyButton
+                  text={x}
+                  label={t("Copy value", "Скопировать значение")}
+                />
               </div>
             ))}
         </Dialog>

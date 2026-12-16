@@ -7,7 +7,13 @@ import {
   type Lang,
   type Table,
 } from "./types";
-import { compile, fresh, type Query, type Group } from "./find/query";
+import {
+  compile,
+  fresh,
+  type Query,
+  type Group,
+  type Column,
+} from "./find/query";
 export const account: Table = {
   name: "account",
   label: "Accounts",
@@ -23,6 +29,14 @@ export const contact: Table = {
   set: "contacts",
   primary: "fullname",
   schema: "Contact",
+};
+export const phonecall: Table = {
+  name: "phonecall",
+  label: "Phone calls",
+  key: "activityid",
+  set: "phonecalls",
+  primary: "subject",
+  schema: "PhoneCall",
 };
 export const user: Table = {
   name: "systemuser",
@@ -41,6 +55,7 @@ const fields: [string, string, string, string][] = [
   ["address1_city", "City", "Адрес 1. Город", "String"],
   ["telephone1", "Main phone", "Основной телефон", "String"],
   ["statuscode", "Status reason", "Причина состояния", "Status"],
+  ["category", "Category", "Категория", "Picklist"],
   ["accountid", "Account ID", "Идентификатор организации", "Uniqueidentifier"],
   ["donotemail", "Do not email", "Не отправлять почту", "Boolean"],
   ["numberofemployees", "Employees", "Количество сотрудников", "Integer"],
@@ -49,12 +64,18 @@ export function attributes(t: Table, lang: Lang): Field[] {
   const items =
     t === account
       ? fields
-      : [
-          [t.primary, "Full name", "Полное имя", "String"],
-          [t.key, "ID", "Идентификатор", "Uniqueidentifier"],
-          ["emailaddress1", "Email", "Электронная почта", "String"],
-          ["parentcustomerid", "Company", "Организация", "Customer"],
-        ];
+      : t === phonecall
+        ? [
+            ["subject", "Subject", "Тема", "String"],
+            ["activityid", "ID", "Идентификатор", "Uniqueidentifier"],
+            ["regardingobjectid", "Regarding", "В отношении", "Lookup"],
+          ]
+        : [
+            [t.primary, "Full name", "Полное имя", "String"],
+            [t.key, "ID", "Идентификатор", "Uniqueidentifier"],
+            ["emailaddress1", "Email", "Электронная почта", "String"],
+            ["parentcustomerid", "Company", "Организация", "Customer"],
+          ];
   const ru = lang === "ru";
   return items.map(([name, en, ruLabel, type]) => ({
     name,
@@ -73,12 +94,17 @@ export function attributes(t: Table, lang: Lang): Field[] {
               ["0", "No"],
               ["1", "Yes"],
             ]
-          : type === "Status"
+          : type === "Picklist"
             ? [
-                ["1", "Active"],
-                ["2", "Inactive"],
+                ["0", ru ? "Клиент" : "Customer"],
+                ["1", ru ? "Партнёр" : "Partner"],
               ]
-            : undefined,
+            : type === "Status"
+              ? [
+                  ["1", "Active"],
+                  ["2", "Inactive"],
+                ]
+              : undefined,
   }));
 }
 export const example: Query = {
@@ -149,6 +175,12 @@ const owners = [
   "Sofia Rossi",
 ];
 export function records(t: Table) {
+  if (t === phonecall)
+    return [1, 1, 1, 1, 2, 2].map((contactId, i): Row => ({
+      activityid: id(1000 + i),
+      subject: "Follow-up " + (i + 1),
+      regardingobjectid: id(contactId),
+    }));
   return Array.from({ length: t === user ? 5 : 108 }, (_, i): Row => {
     const owner = i % 5,
       city = [
@@ -214,11 +246,27 @@ export const relation = {
   from: "parentcustomerid",
   to: "accountid",
 };
-export function simulate(t: Table, q: Query, index: number, size: number) {
+export const callsRelation = {
+  name: "Contact_Phonecalls",
+  kind: "1:N",
+  table: "phonecall",
+  from: "regardingobjectid",
+  to: "contactid",
+};
+export function simulate(
+  t: Table,
+  q: Query,
+  index: number,
+  size: number,
+  input = records(t),
+) {
   function matches(g: Group, row: Row): boolean {
     const tests = g.items.map((x) => {
       if ("items" in x) return matches(x, row);
-      const v = String(row[x.field] ?? row["_" + x.field + "_value"] ?? ""),
+      const prefix = x.entity ? x.entity + "." : "";
+      const v = String(
+          row[prefix + x.field] ?? row[prefix + "_" + x.field + "_value"] ?? "",
+        ),
         a = x.values[0];
       switch (x.op) {
         case "eq":
@@ -250,34 +298,101 @@ export function simulate(t: Table, q: Query, index: number, size: number) {
       (g.logic === "and" ? tests.every(Boolean) : tests.some(Boolean))
     );
   }
-  let rows = records(t).filter((r) => matches(q.filter, r));
-  for (const link of q.links) {
-    const contacts = records(contact);
-    rows = rows.flatMap((r, i) => {
-      const child = contacts[i];
-      if (!matches(link.filter, child)) return link.outer ? [r] : [];
-      return [
-        {
-          ...r,
-          ...Object.fromEntries(
-            Object.entries(child).map(([k, v]) => [link.alias + "." + k, v]),
-          ),
-        },
-      ];
+  let rows = [...input];
+  for (const link of [...q.links, ...(q.lookups ?? [])]) {
+    const candidates = records(
+      [phonecall, account, contact, user].find((t) => t.name === link.name) ||
+        contact,
+    );
+    rows = rows.flatMap((r) => {
+      const children = candidates.filter(
+        (c) =>
+          c[link.from] != null &&
+          c[link.from] === (r[link.to] ?? r["_" + link.to + "_value"]) &&
+          matches(link.filter, c),
+      );
+      if (link.exclude) return children.length ? [] : [r];
+      if (link.exists) return children.length ? [r] : [];
+      if (!children.length) return link.outer ? [r] : [];
+      return children.map((child) => ({
+        ...r,
+        ...Object.fromEntries(
+          Object.entries(child).map(([k, v]) => [link.alias + "." + k, v]),
+        ),
+      }));
     });
   }
+  rows = rows.filter((r) => matches(q.filter, r));
   if (q.aggregate) {
-    const by = q.columns.find((c) => c.fn === "group");
+    const by = q.columns.filter((c) => c.fn === "group");
+    const rawKey = (c: Column, r: Row) =>
+      c.source
+        ? c.source + "." + c.name
+        : c.name in r
+          ? c.name
+          : "_" + c.name + "_value";
+    const raw = (c: Column, r: Row) => {
+      const v = r[rawKey(c, r)];
+      if (!c.date || !v) return v;
+      const d = new Date(String(v));
+      if (c.date === "year" || c.date === "fiscal-year")
+        return d.getUTCFullYear();
+      if (c.date === "day") return d.getUTCDate();
+      if (c.date === "quarter") return Math.floor(d.getUTCMonth() / 3) + 1;
+      if (c.date === "week")
+        return Math.ceil(
+          ((+d - Date.UTC(d.getUTCFullYear(), 0, 1)) / 86400000 + 1) / 7,
+        );
+      return d.getUTCMonth() + 1;
+    };
     const groups = new Map<string, Row[]>();
+    if (!by.length) groups.set("[]", []);
     for (const row of rows) {
-      const k = by ? String(row[by.name] ?? row["_" + by.name + "_value"]) : "";
+      const k = JSON.stringify(by.map((c) => raw(c, row)));
       groups.set(k, [...(groups.get(k) || []), row]);
     }
-    rows = Array.from(groups, ([k, rs]) =>
-      Object.fromEntries(
-        q.columns.map((c) => [c.alias, c.fn === "group" ? k : rs.length]),
-      ),
-    );
+    rows = Array.from(groups.values(), (rs) => {
+      const result: Row = {};
+      for (const c of q.columns) {
+        const values = rs.map((r) => raw(c, r)).filter((v) => v != null);
+        const alias = c.alias!;
+        const total = values.reduce<number>((sum, v) => sum + Number(v), 0);
+        switch (c.fn) {
+          case "group": {
+            result[alias] = values[0];
+            if (!c.date)
+              for (const suffix of [formatted, target]) {
+                const value = rs[0][rawKey(c, rs[0]) + suffix];
+                if (value !== undefined) result[alias + suffix] = value;
+              }
+            break;
+          }
+          case "sum":
+            result[alias] = total;
+            break;
+          case "avg":
+            result[alias] = values.length ? total / values.length : null;
+            break;
+          case "countcolumn":
+            result[alias] = values.length;
+            break;
+          case "distinctcount":
+            result[alias] = new Set(values).size;
+            break;
+          case "min":
+          case "max": {
+            const sorted = values.sort((a, b) =>
+              String(a).localeCompare(String(b), "en", { numeric: true }),
+            );
+            result[alias] = sorted.at(c.fn === "min" ? 0 : -1);
+            break;
+          }
+          default:
+            result[alias] = rs.length;
+        }
+      }
+      return result;
+    });
   }
   for (const o of [...q.orders].reverse())
     rows.sort(
@@ -304,19 +419,42 @@ export async function demo(): Promise<Client> {
     verify: async () => {},
     clear: () => {},
     tables: async (lang) =>
-      [account, contact, user].map((t, i) => ({
+      [account, contact, user, phonecall].map((t, i) => ({
         ...t,
         label:
           lang === "ru"
-            ? ["Организации", "Контакты", "Пользователи"][i]
+            ? ["Организации", "Контакты", "Пользователи", "Звонки"][i]
             : t.label,
       })),
     meta: async (n, l) => ({
       fields: attributes(
-        [account, contact, user].find((t) => t.name === n)!,
+        [account, contact, user, phonecall].find((t) => t.name === n)!,
         l,
       ),
-      relations: n === "account" ? [relation] : [],
+      relations:
+        n === "account"
+          ? [
+              relation,
+              {
+                name: "owner_accounts",
+                kind: "N:1",
+                table: "systemuser",
+                from: "systemuserid",
+                to: "ownerid",
+              },
+            ]
+          : n === "contact"
+            ? [
+                callsRelation,
+                {
+                  name: "contact_customer_accounts",
+                  kind: "N:1",
+                  table: "account",
+                  from: "accountid",
+                  to: "parentcustomerid",
+                },
+              ]
+            : [],
     }),
     views: async (n) => (n === "account" ? views : []),
     lookup: async () => owners.map((n, i) => [id(i + 1), n]),
@@ -327,7 +465,7 @@ export async function demo(): Promise<Client> {
         xml.replace(/ (page|count|returntotalrecordcount)="[^"]+"/g, ""),
       );
       return simulate(
-        [account, contact, user].find((a) => a.name === t.name)!,
+        [account, contact, user, phonecall].find((a) => a.name === t.name)!,
         x.q || fresh(t),
         Number(/ page="(\d+)"/.exec(xml)?.[1] || 1),
         Number(/ count="(\d+)"/.exec(xml)?.[1] || 25),

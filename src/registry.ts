@@ -1,7 +1,11 @@
 import type { ComponentType } from "react";
-import { Search20Regular } from "@fluentui/react-icons";
+import {
+  Search20Regular,
+  Table20Regular,
+  List20Regular,
+} from "@fluentui/react-icons";
 import type { Lang, Client } from "./types";
-export type ToolProps = { client: Client; lang: Lang };
+export type ToolProps = { client: Client; lang: Lang; toolId?: string };
 export type Tool = {
   id: string;
   name: Record<Lang, string>;
@@ -18,6 +22,22 @@ export const tools: Tool[] = [
     available: () => true,
     requires: ["tables", "read", "meta"],
     load: () => import("./find/Workspace"),
+  },
+  {
+    id: "fields",
+    name: { en: "All Fields", ru: "Все поля" },
+    icon: Table20Regular,
+    available: (client) => !!client.env.record?.id,
+    requires: ["tables", "meta", "record"],
+    load: () => import("./form/Inspector"),
+  },
+  {
+    id: "options",
+    name: { en: "Option Sets", ru: "Option Sets" },
+    icon: List20Regular,
+    available: (client) => !!client.env.record?.name,
+    requires: ["tables", "meta", "record"],
+    load: () => import("./form/Inspector"),
   },
 ];
 export const available = (client: Client, registry = tools) =>

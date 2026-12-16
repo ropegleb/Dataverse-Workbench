@@ -3,6 +3,7 @@ import { unzipSync, strFromU8 } from "fflate";
 import { account, attributes, demo, example, id } from "../src/fixtures";
 import {
   compile,
+  formatView,
   parse,
   validate,
   paged,
@@ -25,6 +26,44 @@ const filter = (field: string, value: string, op = "eq"): Query => ({
   filter: { logic: "and", items: [{ field, op, values: [value] }] },
 });
 describe("FetchXML", () => {
+  it.each(["savedqueryid", "userqueryid"])(
+    "opens a compact Dataverse view with %s but detaches the local query",
+    (attribute) => {
+      const xml =
+        `<fetch version="1.0" output-format="xml-platform" mapping="logical" ${attribute}="${id(42)}">` +
+        '<entity name="contact"><attribute name="fullname"/><order attribute="fullname" descending="false"/>' +
+        '<attribute name="emailaddress1"/><filter type="and"><condition attribute="statecode" operator="eq" value="0"/></filter></entity></fetch>';
+      const query = parse(xml).q!;
+      expect(query).toMatchObject({
+        name: "contact",
+        columns: [{ name: "fullname" }, { name: "emailaddress1" }],
+        orders: [{ key: "fullname", desc: false }],
+        filter: { items: [{ field: "statecode", op: "eq", values: ["0"] }] },
+      });
+      query.orders[0].desc = true;
+      const edited = compile(query);
+      expect(edited).not.toContain(attribute);
+      expect(formatView(xml)).not.toContain(attribute);
+      expect(parse(edited).q).toEqual(query);
+    },
+  );
+  it("does not treat unknown view clauses as presentation metadata", () => {
+    const xml = `<fetch savedqueryid="${id(42)}" unknown="1"><entity name="contact"><attribute name="fullname"/></entity></fetch>`;
+    expect(parse(xml)).toEqual({ name: "contact", reason: "unknown" });
+  });
+  it("formats a view without losing linked fields or changing list values", () => {
+    const xml =
+      `<fetch savedqueryid="${id(1)}"><entity name="contact"><attribute name="fullname"/>` +
+      '<filter><condition attribute="fullname" operator="in"><value> A &amp; B </value><value>C</value></condition></filter>' +
+      '<link-entity name="account" from="accountid" to="parentcustomerid" visible="false" link-type="outer" alias="company"><attribute name="name"/></link-entity></entity></fetch>';
+    const formatted = formatView(xml);
+    expect(formatted).toContain('\n  <entity name="contact">');
+    expect(formatted).toContain("<value> A &amp; B </value>");
+    const q = parse(formatted).q!;
+    expect(q.links[0]).toMatchObject({ visible: "false", outer: true });
+    expect(q.columns[1]).toMatchObject({ source: "company", name: "name" });
+    expect(parse(compile(q))).toEqual(parse(xml));
+  });
   it("preserves metacharacters and nested lists", () => {
     const q = filter("name", 'A "B" <&> \'\n');
     q.filter.items.push({
@@ -129,7 +168,7 @@ describe("FetchXML", () => {
     expect(new URL(url).searchParams.get("$filter")).toBe(
       "(name eq 'O''Neil + & #?')",
     );
-    expect(() => odata("", account, example, catalog)).toThrow();
+    expect(odata("", account, example, catalog)).toContain("LastXDays");
     expect(() =>
       odata("", account, { ...q, distinct: true }, catalog),
     ).toThrow();
@@ -222,7 +261,7 @@ describe("read-only boundary", () => {
     expect(
       available(client, [{ ...second, available: () => false }]),
     ).toHaveLength(0);
-    expect(tools).toHaveLength(1);
+    expect(tools.map(t=>t.id)).toEqual(["find","fields","options"]);
   });
 });
 describe("local exports", () => {

@@ -1,7 +1,28 @@
 export type Lang = "en" | "ru";
 export type Mode = "formatted" | "both" | "raw";
 export type Row = Record<string, unknown>;
-export type Env = { origin: string; org: string; user: string; tab: number };
+export type RecordRef = { name: string; id: string; app?: string };
+export type Delegate = {
+  id: string;
+  objectId: string;
+  name: string;
+  email: string;
+};
+export type Acting = {
+  origin: string;
+  org: string;
+  owner: string;
+  id: string;
+  name: string;
+};
+export type Env = {
+  origin: string;
+  org: string;
+  user: string;
+  tab: number;
+  record?: RecordRef;
+  acting?: Acting;
+};
 export type Table = {
   name: string;
   label: string;
@@ -9,11 +30,14 @@ export type Table = {
   schema: string;
   key: string;
   primary: string;
+  objectType?: number;
+  external?: boolean;
 };
 export type Field = {
   name: string;
   label: string;
   type: string;
+  editable?: boolean;
   behavior?: string;
   targets?: string[];
   options?: [string, string][];
@@ -38,14 +62,25 @@ export type Page = {
 export type Client = {
   env: Env;
   verify: () => Promise<void>;
+  record?: (t: Table, id: string, signal: AbortSignal) => Promise<Row>;
+  users?: (term: string, signal: AbortSignal) => Promise<Delegate[]>;
   tables: (lang: Lang) => Promise<Table[]>;
   meta: (name: string, lang: Lang) => Promise<Meta>;
   views: (name: string) => Promise<View[]>;
   clear: () => void;
   read: (table: Table, xml: string, signal: AbortSignal) => Promise<Page>;
+  exportExcel?: (
+    table: Table,
+    xml: string,
+    fields: string[],
+    signal: AbortSignal,
+  ) => Promise<string>;
   lookup: (table: Table, term: string) => Promise<[string, string][]>;
 };
-export const scope = (e: Env) => [e.origin, e.org, e.user].join("|");
+export const scope = (e: Env) =>
+  [e.origin, e.org, e.user, ...(e.acting ? ["as", e.acting.owner] : [])].join(
+    "|",
+  );
 export const identifier = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 export const guid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
 export const lookupType = (type: string) =>
